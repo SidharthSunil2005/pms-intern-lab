@@ -4,6 +4,62 @@ import { z } from "zod"
 export const isoDate = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, "expected YYYY-MM-DD")
+function isRealDate(iso: string): boolean {
+  const t = Date.parse(`${iso}T00:00:00Z`)
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === iso
+}
+
+function nights(from: string, to: string): number {
+  return Math.round(
+    (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000
+  )
+}
+
+function checkStayDates(
+  ctx: z.RefinementCtx,
+  from: string,
+  to: string,
+  fromKey: string,
+  toKey: string,
+  maxNights?: number
+): void {
+  const inOk = isRealDate(from)
+  const outOk = isRealDate(to)
+
+  if (!inOk) {
+    ctx.addIssue({
+      code: "custom",
+      path: [fromKey],
+      message: "not a real calendar date",
+    })
+  }
+
+  if (!outOk) {
+    ctx.addIssue({
+      code: "custom",
+      path: [toKey],
+      message: "not a real calendar date",
+    })
+  }
+
+  if (!inOk || !outOk) return
+
+  const n = nights(from, to)
+
+  if (n <= 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: [toKey],
+      message: `${toKey} must be after ${fromKey}`,
+    })
+  } else if (maxNights !== undefined && n > maxNights) {
+    ctx.addIssue({
+      code: "custom",
+      path: [toKey],
+      message: `stay cannot be longer than ${maxNights} nights`,
+    })
+  }
+}
 
 export const bookingStatuses = [
   "hold",
@@ -45,6 +101,16 @@ export const createBookingInput = z.object({
   notes: z.string().trim().max(2000).optional(),
   guest: guestInput,
 })
+.superRefine((d, ctx) =>
+    checkStayDates(
+      ctx,
+      d.checkIn,
+      d.checkOut,
+      "checkIn",
+      "checkOut",
+      MAX_STAY_NIGHTS
+    )
+  )
 export type CreateBookingInput = z.infer<typeof createBookingInput>
 
 export const listBookingsQuery = z.object({

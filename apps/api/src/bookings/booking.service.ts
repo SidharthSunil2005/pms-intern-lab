@@ -31,67 +31,119 @@ export class BookingService {
    * and a constraint violation surfaces as HTTP 500 instead of 409.
    * ---------------------------------------------------------------------
    */
-  async createBooking(input: CreateBookingInput) {
-    const property = await this.property()
+  
+async createBooking(input: CreateBookingInput) {
+  const property = await this.property()
 
-    const channelCode = input.source === "walkin" ? "walkin" : "direct"
-    const channel = await this.channel(channelCode)
-    if (!channel) throw new DomainError("channel_unknown", "Channel not configured", 500)
+  const channelCode = input.source === "walkin" ? "walkin" : "direct"
+  const channel = await this.channel(channelCode)
 
-    // NOTE (defect #14): a guest row is inserted on every request, so the same
-    // person arriving twice becomes two guests.
-    const [guest] = await this.db
-      .insert(guests)
-      .values({
-        name: input.guest.name,
-        email: input.guest.email ?? null,
-        phone: input.guest.phone ?? null,
+  if (!channel) {
+    throw new DomainError("channel_unknown", "Channel not configured", 500)
+  }
+
+  const type = await this.db.query.roomTypes.findFirst({
+    where: eq(roomTypes.id, input.roomTypeId),
+  })
+
+  const holdExpiresAt = input.hold
+    ? new Date(Date.now() + Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000)
+    : null
+
+  try {
+    const bookingId = await this.db.transaction(async (tx) => {
+
+      // Lock rooms before checking availability
+      await tx
+        .select({ id: rooms.id })
+        .from(rooms)
+        .where(
+          and(
+            eq(rooms.propertyId, property.id),
+            eq(rooms.roomTypeId, input.roomTypeId),
+            eq(rooms.status, "in_service"),
+          ),
+        )
+        .orderBy(rooms.id)
+        .for("update")
+
+      const room = await this.findFreeRoom(
+        tx,
+        property.id,
+        input.roomTypeId,
+        input.checkIn,
+        input.checkOut,
+      )
+
+      if (!room) {
+        throw new DomainError(
+          "sold_out",
+          "No room of that category is free for those dates",
+          409,
+        )
+      }
+
+      const [guest] = await tx
+        .insert(guests)
+        .values({
+          name: input.guest.name,
+          email: input.guest.email ?? null,
+          phone: input.guest.phone ?? null,
+        })
+        .returning()
+
+      const [booking] = await tx
+        .insert(bookings)
+        .values({
+          propertyId: property.id,
+          roomId: room.id,
+          roomTypeId: input.roomTypeId,
+          guestId: guest!.id,
+          channelId: channel.id,
+          checkIn: input.checkIn,
+          checkOut: input.checkOut,
+          status: input.hold ? "hold" : "confirmed",
+          adults: input.adults,
+          children: input.children,
+          rateCents:
+            (type?.baseRateCents ?? 0) *
+            nightsBetween(input.checkIn, input.checkOut),
+          currency: property.currency,
+          holdExpiresAt,
+          notes: input.notes ?? null,
+        })
+        .returning()
+
+      await tx.insert(bookingEvents).values({
+        bookingId: booking!.id,
+        propertyId: property.id,
+        type: "created",
+        actor: input.source === "walkin" ? "front-desk" : "channel",
+        payload: { status: booking!.status, roomId: room.id },
       })
-      .returning()
 
-    const room = await this.findFreeRoom(property.id, input.roomTypeId, input.checkIn, input.checkOut)
-    if (!room) {
-      throw new DomainError("sold_out", "No room of that category is free for those dates", 409)
+      return booking!.id
+    })
+
+    return this.getById(bookingId)
+
+  } catch (error) {
+    const dbError = error as {
+      code?: string
+      cause?: { code?: string }
     }
 
-    const type = await this.db.query.roomTypes.findFirst({
-      where: eq(roomTypes.id, input.roomTypeId),
-    })
+    if (dbError.code === "23P01" || dbError.cause?.code === "23P01") {
+      throw new DomainError(
+        "sold_out",
+        "No room of that category is free for those dates",
+        409,
+      )
+    }
 
-    const holdExpiresAt = input.hold
-      ? new Date(Date.now() + Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000)
-      : null
-
-    const [booking] = await this.db
-      .insert(bookings)
-      .values({
-        propertyId: property.id,
-        roomId: room.id,
-        roomTypeId: input.roomTypeId,
-        guestId: guest!.id,
-        channelId: channel.id,
-        checkIn: input.checkIn,
-        checkOut: input.checkOut,
-        status: input.hold ? "hold" : "confirmed",
-        adults: input.adults,
-        children: input.children,
-        rateCents: (type?.baseRateCents ?? 0) * nightsBetween(input.checkIn, input.checkOut),
-        currency: property.currency,
-        holdExpiresAt,
-        notes: input.notes ?? null,
-      })
-      .returning()
-
-    await this.db.insert(bookingEvents).values({
-      bookingId: booking!.id,
-      propertyId: property.id,
-      type: "created",
-      actor: input.source === "walkin" ? "front-desk" : "channel",
-      payload: { status: booking!.status, roomId: room.id },
-    })
-
-    return this.getById(booking!.id)
+    throw error
   }
+}
 
   async list(filters: { from?: string; to?: string; status?: string }) {
     const where = []
@@ -150,46 +202,75 @@ export class BookingService {
   }
 
   /** Naive: fetch candidates, filter in memory with the (buggy) domain overlaps(). */
-  private async findFreeRoom(
-    propertyId: number,
-    roomTypeId: number,
-    checkIn: string,
-    checkOut: string,
-  ) {
-    const candidates = await this.db
-      .select()
-      .from(rooms)
+  
+private async findFreeRoom(
+  db: Pick<Database, "select">,
+  propertyId: number,
+  roomTypeId: number,
+  checkIn: string,
+  checkOut: string,
+) {
+  const candidates = await db
+    .select()
+    .from(rooms)
+    .where(
+      and(
+        eq(rooms.propertyId, propertyId),
+        eq(rooms.roomTypeId, roomTypeId),
+        eq(rooms.status, "in_service"),
+      ),
+    )
+
+  if (candidates.length === 0) return null
+
+  const ids = candidates.map((c) => c.id)
+
+  const [stays, blocks] = await Promise.all([
+    db
+      .select({
+        roomId: bookings.roomId,
+        checkIn: bookings.checkIn,
+        checkOut: bookings.checkOut,
+      })
+      .from(bookings)
       .where(
         and(
-          eq(rooms.propertyId, propertyId),
-          eq(rooms.roomTypeId, roomTypeId),
-          eq(rooms.status, "in_service"),
+          inArray(bookings.roomId, ids),
+          inArray(bookings.status, occupyingStatuses),
         ),
-      )
-    if (candidates.length === 0) return null
+      ),
 
-    const ids = candidates.map((c) => c.id)
-    const [stays, blocks] = await Promise.all([
-      this.db
-        .select({ roomId: bookings.roomId, checkIn: bookings.checkIn, checkOut: bookings.checkOut })
-        .from(bookings)
-        .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses))),
-      this.db
-        .select({ roomId: roomBlocks.roomId, startsOn: roomBlocks.startsOn, endsOn: roomBlocks.endsOn })
-        .from(roomBlocks)
-        .where(inArray(roomBlocks.roomId, ids)),
-    ])
+    db
+      .select({
+        roomId: roomBlocks.roomId,
+        startsOn: roomBlocks.startsOn,
+        endsOn: roomBlocks.endsOn,
+      })
+      .from(roomBlocks)
+      .where(inArray(roomBlocks.roomId, ids)),
+  ])
 
-    const wanted = { from: checkIn, to: checkOut }
-    return (
-      candidates.find((room) => {
-        const clash =
-          stays.some((s) => s.roomId === room.id && overlaps(wanted, { from: s.checkIn, to: s.checkOut })) ||
-          blocks.some((b) => b.roomId === room.id && overlaps(wanted, { from: b.startsOn, to: b.endsOn }))
-        return !clash
-      }) ?? null
-    )
-  }
+  const wanted = { from: checkIn, to: checkOut }
+
+  return (
+    candidates.find((room) => {
+      const clash =
+        stays.some(
+          (s) =>
+            s.roomId === room.id &&
+            overlaps(wanted, { from: s.checkIn, to: s.checkOut }),
+        ) ||
+        blocks.some(
+          (b) =>
+            b.roomId === room.id &&
+            overlaps(wanted, { from: b.startsOn, to: b.endsOn }),
+        )
+
+      return !clash
+    }) ?? null
+  )
+}
+
 
   private async property() {
     const [row] = await this.db.select().from(properties).limit(1)
